@@ -1,0 +1,32 @@
+name: Workflow Lint
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/workflow-lint-baseline.json"
+      - "**/Cargo.toml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/**"
+      - ".github/workflow-lint-baseline.json"
+      - "**/Cargo.toml"
+  workflow_dispatch:
+
+concurrency:
+  group: caller-workflow-lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    name: Validate GitHub Actions Workflows
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml@0473c2658a5c101b179b1953e9e64d0494598b8c
+    with:
+      tools_ref: 0473c2658a5c101b179b1953e9e64d0494598b8c
+      baseline_path: .github/workflow-lint-baseline.json
+      artifact_name: workflow-lint-report-backend
