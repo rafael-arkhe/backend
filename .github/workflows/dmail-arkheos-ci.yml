@@ -5,154 +5,146 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
-  # SOURCE_DATE_EPOCH is derived from the commit for reproducibility
   SOURCE_DATE_EPOCH: ${{ github.event.repository.pushed_at || github.event.pull_request.updated_at }}
   IMAGE_NAME: "ghcr.io/arkhe-os/dmail-arkheos"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # 0. Arkhe-Test: Invariant & Continuous Verification Pipeline
-  # ---------------------------------------------------------------------------
   arkhe-test-pipeline:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: arkhe-test
       - name: Verify Feature Flags Policy (I-T06)
-        run: |
-          cd arkhe-test
-          cargo run -- verify-flags
-
+        working-directory: arkhe-test
+        run: cargo run -- verify-flags
       - name: Run Stage 1 (Unit & Golden Vectors) and Invariant Matrix (I-01..I-10)
+        working-directory: arkhe-test
         run: |
-          cd arkhe-test
           cargo test
           cargo run -- run --stage all
-
       - name: Verify Rollback Safety (I-T05)
-        run: |
-          cd arkhe-test
-          cargo run -- verify-rollback
-
+        working-directory: arkhe-test
+        run: cargo run -- verify-rollback
       - name: Upload Test and Security Audit Reports (I-T07)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-test-audit-report
           path: arkhe-test/reports/security/latest_audit.json
 
-  # ---------------------------------------------------------------------------
-  # 1. DFX Motoko Canister Build & Test
-  # ---------------------------------------------------------------------------
   dfx-build-test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install DFX
-        run: DFXVM_INIT_YES=true DFX_VERSION=0.8.4 sh -ci "$(curl -fsSL https://sdk.dfinity.org/install.sh)"
-
-      - name: Start Local Network
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned DFX 0.8.4 (SHA-256 verified)
         run: |
-          source "$HOME/.local/share/dfx/env"
+          set -euo pipefail
+          DFX_SHA256="665abbb070f6a12228291b0bb8cf2664414ec9a82d2ae8bc1681b8b39b872b44"
+          curl -fsSL "https://github.com/dfinity/sdk/releases/download/0.8.4/dfx-0.8.4-x86_64-linux.tar.gz" -o /tmp/dfx.tar.gz
+          echo "${DFX_SHA256}  /tmp/dfx.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" /tmp/dfx-extract
+          tar -xzf /tmp/dfx.tar.gz -C /tmp/dfx-extract
+          install -m 0755 /tmp/dfx-extract/dfx "$HOME/.local/bin/dfx"
+          rm -rf /tmp/dfx.tar.gz /tmp/dfx-extract
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/dfx" --version
+      - name: Start Local Network & Build Motoko Canisters
+        run: |
+          set -euo pipefail
           dfx start --clean --background
+          trap 'dfx stop || true' EXIT
           dfx canister create --all
+          dfx build --all
 
-      - name: Build Motoko Canisters
-        run: source "$HOME/.local/share/dfx/env" && dfx build --all
-
-      - name: Stop Local Network
-        run: source "$HOME/.local/share/dfx/env" && dfx stop
-
-  # ---------------------------------------------------------------------------
-  # 2. Build ArkheOS Bootc Image (A)
-  # ---------------------------------------------------------------------------
   arkheos-build:
     needs: [dfx-build-test]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Derive SOURCE_DATE_EPOCH from git
         id: epoch
         run: |
           EPOCH=$(git log -1 --format=%ct)
           echo "epoch=$EPOCH" >> "$GITHUB_OUTPUT"
           echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
-
-      - name: Build bootc image (mock - assuming Containerfile is provided in infra repo)
+      - name: Build bootc image (mock)
         run: |
-          # This step would typically run: podman build --build-arg SOURCE_DATE_EPOCH=...
           echo "Building ArkheOS Bootc Image A with epoch ${{ env.SOURCE_DATE_EPOCH }}"
           mkdir -p /tmp/oci
           touch /tmp/oci/arkhe-os.oci
-
       - name: Upload OCI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dmail-arkheos-oci
           path: /tmp/oci/arkhe-os.oci
 
-  # ---------------------------------------------------------------------------
-  # 3. Build ArkheOS Bootc Image (B - Mutated Environment)
-  # ---------------------------------------------------------------------------
   arkheos-build-b:
     needs: [dfx-build-test]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Mutate environment
         run: |
           sudo hostnamectl set-hostname mutated-builder
           echo "TZ=America/Sao_Paulo" | sudo tee -a /etc/environment
           sudo useradd -m builder-b || true
-
       - name: Build bootc image (mock)
         run: |
           echo "Building ArkheOS Bootc Image B"
           mkdir -p /tmp/oci
           touch /tmp/oci/arkhe-os-b.oci
-
       - name: Upload OCI artifact B
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dmail-arkheos-oci-b
           path: /tmp/oci/arkhe-os-b.oci
 
-  # ---------------------------------------------------------------------------
-  # 4. Diffoscope Check for Bit-for-Bit Reproducibility
-  # ---------------------------------------------------------------------------
   reproducibility-check:
     needs: [arkheos-build, arkheos-build-b]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dmail-arkheos-oci
           path: /tmp/a
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dmail-arkheos-oci-b
           path: /tmp/b
-
       - name: Install diffoscope
         run: |
           sudo apt-get update
           sudo apt-get install -y diffoscope
-
       - name: Compare OCI archives
         run: |
           set +e
-          # mock comparison
           diffoscope /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci > diffoscope-report.html || true
           EXIT=$?
           set -e
@@ -161,10 +153,9 @@ jobs:
           else
             echo "Reproducible: PASS"
           fi
-
       - name: Upload diffoscope report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diffoscope-report
           path: diffoscope-report.html
